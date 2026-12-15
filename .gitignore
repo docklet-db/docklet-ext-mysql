@@ -1,3 +1,4 @@
-/target
 /dist
 /packages
+/docklet-driver-mysql
+/docklet-driver-mysql.exe
