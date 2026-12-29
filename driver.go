@@ -25,6 +25,7 @@ type session struct {
 	conn          *sql.Conn
 	cfg           *mysql.Config
 	connID        uint64
+	serverInfo    string
 	opMu          sync.Mutex
 	autoCommit    atomic.Bool
 	inTx          atomic.Bool
@@ -143,7 +144,62 @@ func dialOnce(config ConnectionConfig, password *string) (*session, error) {
 	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&cid); err == nil && cid.Valid && cid.Int64 > 0 {
 		s.connID = uint64(cid.Int64)
 	}
+	s.probeServerInfo(ctx)
 	return s, nil
+}
+
+// formatMysqlServerVersion combines VERSION() and @@version_comment into a concise identity
+// string that surfaces MySQL-protocol derivatives (OceanBase, PolarDB-X, TiDB, Doris, StarRocks,
+// MariaDB, SingleStore) while preserving "MySQL <ver>" for standard MySQL servers.
+func formatMysqlServerVersion(version, comment string) string {
+	ver := strings.TrimSpace(version)
+	cmt := strings.TrimSpace(comment)
+	if ver == "" {
+		return cmt
+	}
+	if cmt != "" {
+		lcVer := strings.ToLower(ver)
+		lcCmt := strings.ToLower(cmt)
+		isGeneric := strings.HasPrefix(lcCmt, "mysql community") ||
+			strings.HasPrefix(lcCmt, "mysql enterprise") ||
+			strings.HasPrefix(lcCmt, "source distribution") ||
+			strings.HasPrefix(lcCmt, "homebrew") ||
+			strings.HasPrefix(lcCmt, "(ubuntu)") ||
+			strings.HasPrefix(lcCmt, "(debian)")
+		if !isGeneric && !strings.Contains(lcVer, lcCmt) && !strings.Contains(lcCmt, lcVer) {
+			// Check whether comment carries a recognizable derivative name not already in version
+			for _, brand := range []string{"polardb", "oceanbase", "tidb", "doris", "starrocks", "mariadb", "singlestore", "clickhouse", "vitess", "percona"} {
+				if strings.Contains(lcCmt, brand) && !strings.Contains(lcVer, brand) {
+					return fmt.Sprintf("%s (MySQL %s)", cmt, ver)
+				}
+			}
+		}
+	}
+	return "MySQL " + ver
+}
+
+func (s *session) probeServerInfo(ctx context.Context) {
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var ver sql.NullString
+	if err := s.conn.QueryRowContext(pctx, "SELECT VERSION()").Scan(&ver); err != nil || !ver.Valid || strings.TrimSpace(ver.String) == "" {
+		return
+	}
+	var cmt sql.NullString
+	_ = s.conn.QueryRowContext(pctx, "SELECT @@version_comment").Scan(&cmt)
+	s.serverInfo = formatMysqlServerVersion(ver.String, cmt.String)
+}
+
+func (s *session) serverVersion() *string {
+	if s.serverInfo != "" {
+		v := s.serverInfo
+		return &v
+	}
+	return nil
+}
+
+func (s *session) queryErr(err error, queryID, op string) *DatabaseError {
+	return queryErrorWithContext(err, queryID, s.serverInfo, op)
 }
 
 func openSession(config ConnectionConfig, password *string) (*session, error) {
@@ -162,21 +218,10 @@ func openSession(config ConnectionConfig, password *string) (*session, error) {
 	return s, err
 }
 
-func (s *session) serverVersion() *string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var ver sql.NullString
-	if err := s.conn.QueryRowContext(ctx, "SELECT VERSION()").Scan(&ver); err == nil && ver.Valid && strings.TrimSpace(ver.String) != "" {
-		v := "MySQL " + strings.TrimSpace(ver.String)
-		return &v
-	}
-	return nil
-}
-
 func (s *session) beginIfNeeded(ctx context.Context) error {
 	if !s.autoCommit.Load() && !s.inTx.Load() {
 		if _, err := s.conn.ExecContext(ctx, "START TRANSACTION"); err != nil {
-			return queryError(err, "")
+			return s.queryErr(err, "", "begin_tx")
 		}
 		s.inTx.Store(true)
 	}
@@ -188,11 +233,13 @@ func (s *session) endTx(ctx context.Context, commit bool) error {
 		return nil
 	}
 	stmt := "ROLLBACK"
+	op := "rollback"
 	if commit {
 		stmt = "COMMIT"
+		op = "commit"
 	}
 	if _, err := s.conn.ExecContext(ctx, stmt); err != nil {
-		return queryError(err, "")
+		return s.queryErr(err, "", op)
 	}
 	s.inTx.Store(false)
 	return nil
@@ -345,13 +392,13 @@ func (d *MysqlDriver) ExecuteQuery(id string, request QueryRequest) (QueryResult
 			s.inTx.Store(false)
 		}
 		if err != nil {
-			return QueryResult{}, queryError(err, request.QueryID)
+			return QueryResult{}, s.queryErr(err, request.QueryID, "")
 		}
 		defer rows.Close()
 
 		colTypes, err := rows.ColumnTypes()
 		if err != nil {
-			return QueryResult{}, queryError(err, request.QueryID)
+			return QueryResult{}, s.queryErr(err, request.QueryID, "")
 		}
 		if len(colTypes) == 0 {
 			return emptyResult(request.QueryID, nil, started, s.inTx.Load()), nil
@@ -382,7 +429,7 @@ func (d *MysqlDriver) ExecuteQuery(id string, request QueryRequest) (QueryResult
 				raws[i] = nil
 			}
 			if err := rows.Scan(targets...); err != nil {
-				return QueryResult{}, queryError(err, request.QueryID)
+				return QueryResult{}, s.queryErr(err, request.QueryID, "")
 			}
 			row := make([]Value, len(colTypes))
 			for i := range raws {
@@ -391,7 +438,7 @@ func (d *MysqlDriver) ExecuteQuery(id string, request QueryRequest) (QueryResult
 			outRows = append(outRows, row)
 		}
 		if err := rows.Err(); err != nil {
-			return QueryResult{}, queryError(err, request.QueryID)
+			return QueryResult{}, s.queryErr(err, request.QueryID, "")
 		}
 		return QueryResult{
 			QueryID:       request.QueryID,
@@ -409,7 +456,7 @@ func (d *MysqlDriver) ExecuteQuery(id string, request QueryRequest) (QueryResult
 		s.inTx.Store(false)
 	}
 	if err != nil {
-		return QueryResult{}, queryError(err, request.QueryID)
+		return QueryResult{}, s.queryErr(err, request.QueryID, "")
 	}
 	var affectedPtr *int64
 	if n, rerr := res.RowsAffected(); rerr == nil {

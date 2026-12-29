@@ -10,7 +10,7 @@ import (
 )
 
 // DriverVersion must match manifest.json's version (verified by tests).
-const DriverVersion = "0.1.3"
+const DriverVersion = "0.1.4"
 
 func main() {
 	if err := Serve(NewMysqlDriver(), DriverVersion, os.Stdin, os.Stdout); err != nil {

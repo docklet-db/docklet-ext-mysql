@@ -233,21 +233,47 @@ func connectError(err error) *DatabaseError {
 	return &DatabaseError{Code: "connectionFailed", Message: err.Error()}
 }
 
-func queryError(err error, queryID string) *DatabaseError {
+func queryErrorWithContext(err error, queryID, server, op string) *DatabaseError {
 	if errors.Is(err, context.Canceled) {
 		return &DatabaseError{Code: "cancelled", Query: queryID}
 	}
+	var sqlState *string
+	var errNum uint16
 	if me, ok := mysqlErr(err); ok {
 		if me.Number == 1317 && queryID != "" {
 			return &DatabaseError{Code: "cancelled", Query: queryID}
 		}
-		state := string(me.SQLState[:])
-		if strings.TrimRight(state, "\x00") != "" {
-			s := strings.TrimRight(state, "\x00")
-			return &DatabaseError{Code: "query", Message: err.Error(), SQLState: &s}
+		errNum = me.Number
+		if s := strings.TrimRight(string(me.SQLState[:]), "\x00"); s != "" {
+			sqlState = &s
 		}
 	}
-	return &DatabaseError{Code: "query", Message: err.Error()}
+
+	msg := err.Error()
+	ctxParts := make([]string, 0, 3)
+	if srv := strings.TrimSpace(server); srv != "" {
+		ctxParts = append(ctxParts, "server: "+srv)
+	}
+	if errNum != 0 {
+		if sqlState != nil {
+			ctxParts = append(ctxParts, "Error "+strconv.Itoa(int(errNum))+" ("+*sqlState+")")
+		} else {
+			ctxParts = append(ctxParts, "Error "+strconv.Itoa(int(errNum)))
+		}
+	} else if sqlState != nil {
+		ctxParts = append(ctxParts, "SQLSTATE: "+*sqlState)
+	}
+	if opName := strings.TrimSpace(op); opName != "" {
+		ctxParts = append(ctxParts, "op: "+opName)
+	}
+	if len(ctxParts) > 0 {
+		msg += "\n[" + strings.Join(ctxParts, " | ") + "]"
+	}
+	return &DatabaseError{Code: "query", Message: msg, SQLState: sqlState}
+}
+
+func queryError(err error, queryID string) *DatabaseError {
+	return queryErrorWithContext(err, queryID, "", "")
 }
 
 // canonicalTypeName normalizes go-sql-driver/mysql's DatabaseTypeName().

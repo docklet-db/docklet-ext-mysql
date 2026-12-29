@@ -44,11 +44,13 @@ func (r *rng) intn(n int) int { return int(r.nextU64() % uint64(n)) }
 // --- Minimal real-TCP MySQL v10 mock server for testing auth handshakes ---
 
 type mockServerOpts struct {
-	initialPlugin string // e.g. "mysql_native_password" or "sha256_password"
-	switchPlugin  string // if non-empty, send AuthSwitchRequest to this plugin
-	expectedPass  string
-	enableTLS     bool
-	versionString string
+	initialPlugin  string // e.g. "mysql_native_password" or "sha256_password"
+	switchPlugin   string // if non-empty, send AuthSwitchRequest to this plugin
+	expectedPass   string
+	enableTLS      bool
+	versionString  string
+	versionComment string
+	degradeMeta    bool // simulate OLAP/compatible engine with missing information_schema views
 }
 
 func writeMyPacket(w io.Writer, seq byte, payload []byte) error {
@@ -433,6 +435,92 @@ func handleMockConn(c net.Conn, opts mockServerOpts, rsaKey *rsa.PrivateKey, pub
 			case upper == "SELECT VERSION()":
 				v := ver
 				_ = writeTextResultSet(c, 1, []mockColDef{{name: "VERSION()", fieldType: 0xfd, charset: 45}}, [][]*string{{&v}})
+			case upper == "SELECT @@VERSION_COMMENT":
+				if opts.versionComment != "" {
+					v := opts.versionComment
+					_ = writeTextResultSet(c, 1, []mockColDef{{name: "@@version_comment", fieldType: 0xfd, charset: 45}}, [][]*string{{&v}})
+				} else {
+					var ep []byte
+					ep = append(ep, 0xff)
+					ep = binary.LittleEndian.AppendUint16(ep, 1193)
+					ep = append(ep, '#')
+					ep = append(ep, "HY000"...)
+					ep = append(ep, "Unknown system variable 'version_comment'"...)
+					_ = writeMyPacket(c, 1, ep)
+				}
+			case opts.degradeMeta && strings.Contains(upper, "INFORMATION_SCHEMA.SCHEMATA"):
+				var ep []byte
+				ep = append(ep, 0xff)
+				ep = binary.LittleEndian.AppendUint16(ep, 1109)
+				ep = append(ep, '#')
+				ep = append(ep, "42S02"...)
+				ep = append(ep, "Unknown table 'SCHEMATA' in information_schema"...)
+				_ = writeMyPacket(c, 1, ep)
+			case opts.degradeMeta && upper == "SHOW DATABASES":
+				sysDB, appDB, obDB := "information_schema", "analytics_db", "oceanbase"
+				_ = writeTextResultSet(c, 1, []mockColDef{{name: "Database", fieldType: 0xfd, charset: 45}}, [][]*string{{&sysDB}, {&appDB}, {&obDB}})
+			case opts.degradeMeta && strings.Contains(upper, "INFORMATION_SCHEMA.KEY_COLUMN_USAGE"):
+				var ep []byte
+				ep = append(ep, 0xff)
+				ep = binary.LittleEndian.AppendUint16(ep, 1105)
+				ep = append(ep, '#')
+				ep = append(ep, "HY000"...)
+				ep = append(ep, "KEY_COLUMN_USAGE unsupported"...)
+				_ = writeMyPacket(c, 1, ep)
+			case opts.degradeMeta && strings.Contains(upper, "INFORMATION_SCHEMA.COLUMNS"):
+				cName, cType, cNull, cPK := "id", "bigint(20)", "NO", "1"
+				_ = writeTextResultSet(c, 1, []mockColDef{
+					{name: "COLUMN_NAME", fieldType: 0xfd, charset: 45},
+					{name: "COLUMN_TYPE", fieldType: 0xfd, charset: 45},
+					{name: "IS_NULLABLE", fieldType: 0xfd, charset: 45},
+					{name: "IS_PK", fieldType: 0x08, charset: 63},
+					{name: "COLUMN_DEFAULT", fieldType: 0xfd, charset: 45},
+					{name: "COLUMN_COMMENT", fieldType: 0xfd, charset: 45},
+				}, [][]*string{{&cName, &cType, &cNull, &cPK, nil, nil}})
+			case opts.degradeMeta && strings.Contains(upper, "CREATE_OPTIONS"):
+				var ep []byte
+				ep = append(ep, 0xff)
+				ep = binary.LittleEndian.AppendUint16(ep, 1054)
+				ep = append(ep, '#')
+				ep = append(ep, "42S22"...)
+				ep = append(ep, "Unknown column 'CREATE_OPTIONS'"...)
+				_ = writeMyPacket(c, 1, ep)
+			case opts.degradeMeta && strings.Contains(upper, "INFORMATION_SCHEMA.TABLES"):
+				tt, cmt := "BASE TABLE", "olap table"
+				_ = writeTextResultSet(c, 1, []mockColDef{
+					{name: "TABLE_TYPE", fieldType: 0xfd, charset: 45},
+					{name: "TABLE_COMMENT", fieldType: 0xfd, charset: 45},
+				}, [][]*string{{&tt, &cmt}})
+			case opts.degradeMeta && (strings.Contains(upper, "STATISTICS") || strings.Contains(upper, "TABLE_CONSTRAINTS") || strings.Contains(upper, "REFERENTIAL_CONSTRAINTS") || strings.Contains(upper, "TRIGGERS")):
+				var ep []byte
+				ep = append(ep, 0xff)
+				ep = binary.LittleEndian.AppendUint16(ep, 1105)
+				ep = append(ep, '#')
+				ep = append(ep, "HY000"...)
+				ep = append(ep, "catalog table unsupported"...)
+				_ = writeMyPacket(c, 1, ep)
+			case opts.degradeMeta && strings.HasPrefix(upper, "SHOW CREATE TABLE"):
+				var ep []byte
+				ep = append(ep, 0xff)
+				ep = binary.LittleEndian.AppendUint16(ep, 1347)
+				ep = append(ep, '#')
+				ep = append(ep, "HY000"...)
+				ep = append(ep, "'analytics_db.v_sales' is not BASE TABLE"...)
+				_ = writeMyPacket(c, 1, ep)
+			case opts.degradeMeta && strings.HasPrefix(upper, "SHOW CREATE VIEW"):
+				vName, vDDL := "v_sales", "CREATE VIEW `v_sales` AS SELECT 1"
+				_ = writeTextResultSet(c, 1, []mockColDef{
+					{name: "View", fieldType: 0xfd, charset: 45},
+					{name: "Create View", fieldType: 0xfd, charset: 45},
+				}, [][]*string{{&vName, &vDDL}})
+			case strings.Contains(upper, "FAIL_WITH_CTX"):
+				var ep []byte
+				ep = append(ep, 0xff)
+				ep = binary.LittleEndian.AppendUint16(ep, 1105)
+				ep = append(ep, '#')
+				ep = append(ep, "HY000"...)
+				ep = append(ep, "syntax not supported on distributed node"...)
+				_ = writeMyPacket(c, 1, ep)
 			case strings.HasPrefix(upper, "SELECT"):
 				iVal := "-123"
 				uBig := "18446744073709551615"
@@ -849,5 +937,95 @@ func TestNDJSONProtocolContractAndMockRoundtrip(t *testing.T) {
 	tcOK, ok := replies[7]["ok"].(map[string]any)
 	if !ok || tcOK["kind"] != "mysql" {
 		t.Fatalf("NDJSON testConnection over sha256_password failed: %#v", replies[7])
+	}
+}
+
+func TestFormatMysqlServerVersionAndCompatDegradation(t *testing.T) {
+	// 1. Version formatting across MySQL and MySQL-protocol derivatives
+	cases := []struct {
+		ver, cmt, want string
+	}{
+		{"8.0.36", "MySQL Community Server - GPL", "MySQL 8.0.36"},
+		{"8.0.2-PolarDB-X", "", "MySQL 8.0.2-PolarDB-X"},
+		{"5.7.25", "OceanBase 4.2.1.0", "OceanBase 4.2.1.0 (MySQL 5.7.25)"},
+		{"5.7.25", "Apache Doris version 2.1.4", "Apache Doris version 2.1.4 (MySQL 5.7.25)"},
+		{"8.0.11-TiDB-v7.5.1", "TiDB Server", "MySQL 8.0.11-TiDB-v7.5.1"},
+	}
+	for _, tc := range cases {
+		if got := formatMysqlServerVersion(tc.ver, tc.cmt); got != tc.want {
+			t.Fatalf("formatMysqlServerVersion(%q, %q) = %q, want %q", tc.ver, tc.cmt, got, tc.want)
+		}
+	}
+
+	// 2. Real-TCP mock server simulating a MySQL-compatible derivative (OceanBase / Doris)
+	host, port, cleanup := startMockMySQLServer(t, mockServerOpts{
+		initialPlugin:  "mysql_native_password",
+		expectedPass:   "compat_pass",
+		versionString:  "5.7.25",
+		versionComment: "OceanBase 4.2.1.0",
+		degradeMeta:    true,
+	})
+	defer cleanup()
+
+	d := NewMysqlDriver()
+	summary, err := d.Connect(ConnectionConfig{
+		Kind: "mysql", Host: host, Port: port, User: "root@sys", SSLMode: "disable",
+	}, strPtr("compat_pass"))
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	defer d.Disconnect(summary.ID)
+
+	if summary.ServerVersion == nil || *summary.ServerVersion != "OceanBase 4.2.1.0 (MySQL 5.7.25)" {
+		t.Fatalf("unexpected serverVersion: %v", summary.ServerVersion)
+	}
+
+	// Query error must include server identity, MySQL error number, and SQLSTATE
+	_, err = d.ExecuteQuery(summary.ID, QueryRequest{QueryID: "q-err", SQL: "SELECT FAIL_WITH_CTX", MaxRows: 10})
+	if err == nil {
+		t.Fatal("expected query error")
+	}
+	dbErr, ok := err.(*DatabaseError)
+	if !ok {
+		t.Fatalf("expected *DatabaseError, got %T", err)
+	}
+	if !strings.Contains(dbErr.Message, "server: OceanBase 4.2.1.0 (MySQL 5.7.25)") || !strings.Contains(dbErr.Message, "Error 1105 (HY000)") {
+		t.Fatalf("error message missing server/code diagnostic context: %q", dbErr.Message)
+	}
+
+	// ListSchemas degrades to SHOW DATABASES and filters system schemas
+	schemas, err := d.ListSchemas(summary.ID)
+	if err != nil {
+		t.Fatalf("ListSchemas fallback failed: %v", err)
+	}
+	if len(schemas) != 1 || schemas[0].Name != "analytics_db" {
+		t.Fatalf("unexpected schemas: %+v", schemas)
+	}
+
+	// DescribeTable degrades cleanly when KEY_COLUMN_USAGE fails
+	desc, err := d.DescribeTable(summary.ID, "analytics_db", "sales")
+	if err != nil {
+		t.Fatalf("DescribeTable fallback failed: %v", err)
+	}
+	if len(desc.Columns) != 1 || desc.Columns[0].Name != "id" || !desc.Columns[0].PrimaryKey {
+		t.Fatalf("unexpected columns: %+v", desc.Columns)
+	}
+
+	// DescribeDetails degrades cleanly when CREATE_OPTIONS / STATISTICS / TABLE_CONSTRAINTS are absent
+	details, err := d.DescribeDetails(summary.ID, "analytics_db", "sales")
+	if err != nil {
+		t.Fatalf("DescribeDetails fallback failed: %v", err)
+	}
+	if details.Comment == nil || *details.Comment != "olap table" {
+		t.Fatalf("unexpected details comment: %+v", details.Comment)
+	}
+
+	// ObjectDDL falls back to SHOW CREATE VIEW when SHOW CREATE TABLE fails on a view
+	ddl, err := d.ObjectDDL(summary.ID, "analytics_db", "v_sales")
+	if err != nil {
+		t.Fatalf("ObjectDDL view fallback failed: %v", err)
+	}
+	if !strings.Contains(ddl, "CREATE VIEW `v_sales`") {
+		t.Fatalf("unexpected view DDL: %q", ddl)
 	}
 }
